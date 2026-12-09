@@ -78,6 +78,7 @@
 #include <string.h>
 #include <getopt.h>
 #include <time.h>
+#include <math.h>
 
 #ifdef __linux__
 #include <unistd.h>
@@ -121,8 +122,10 @@ typedef struct {
     variant_t variant;
     const char *csv_path;
     const char *per_hash_path;
+    const char *idle_rate_arg;
     int quiet;
     int no_rapl;
+    int idle_only;
 } run_cfg;
 
 typedef struct {
@@ -351,16 +354,37 @@ static int rapl_open(rapl_src *r) {
         if (strstr(nm, "package") == NULL && strstr(nm, "pkg") == NULL) {
             continue;
         }
+        snprintf(rpath, sizeof(rpath), "%s/max_energy_range_uj", dpath);
+        r->range[r->count] = read_u64_file(rpath, UINT64_MAX);
+        /* A usable RAPL domain must expose a sane counter wrap range; a
+         * missing max_energy_range_uj (UINT64_MAX fallback) or a zero range
+         * means the domain cannot be measured safely, so it is rejected. */
+        if (r->range[r->count] == 0 || r->range[r->count] == UINT64_MAX) {
+            continue;
+        }
         snprintf(r->path[r->count], 256, "%s", epath);
         snprintf(r->name[r->count], 128, "%s",
                  nm[0] != '\0' ? nm : e->d_name);
-        snprintf(rpath, sizeof(rpath), "%s/max_energy_range_uj", dpath);
-        r->range[r->count] = read_u64_file(rpath, UINT64_MAX);
         ++r->count;
     }
     closedir(dir);
-    if (r->count > 0) {
-        int i;
+    /* Reject configurations with fewer than two DISTINCT package domains:
+     * the energy experiments require both physical packages. */
+    if (r->count == 2) {
+        int i, j;
+        int distinct = 1;
+        for (i = 0; i < r->count; ++i) {
+            for (j = i + 1; j < r->count; ++j) {
+                if (strcmp(r->name[i], r->name[j]) == 0) {
+                    distinct = 0;
+                }
+            }
+        }
+        if (!distinct) {
+            r->count = 0;
+            r->available = 0;
+            return 0;
+        }
         r->available = 1;
         snprintf(r->domains_label, sizeof(r->domains_label), "%s",
                  r->name[0]);
@@ -381,7 +405,7 @@ static int rapl_snap_read(const rapl_src *r, rapl_snap *s) {
     }
     for (i = 0; i < r->count; ++i) {
         s->v[i] = read_u64_file(r->path[i], UINT64_MAX);
-        if (s->v[i] == UINT64_MAX) {
+        if (s->v[i] == UINT64_MAX || s->v[i] >= r->range[i]) {
             return 0;
         }
     }
@@ -529,6 +553,9 @@ static void usage(const char *prog) {
         "      --pwdlen N         password length in bytes (default %u)\n"
         "      --saltlen N        salt length in bytes (default %u)\n"
         "      --no-rapl          disable RAPL energy sampling\n"
+        "      --idle-only        sample idle package power and exit\n"
+        "      --idle-rate D1=V1,D2=V2  per-domain idle rates in uJ/s matched\n"
+        "                         by domain name (skip sampling)\n"
         "  -q, --quiet            suppress per-trial progress output\n",
         prog, DEFAULT_HASHES, DEFAULT_TRIALS, DEFAULT_WARMUP, DEFAULT_MCOST,
         DEFAULT_TCOST, DEFAULT_LANES, DEFAULT_OUTLEN, DEFAULT_PWDLEN,
@@ -543,7 +570,9 @@ static int parse_args(int argc, char **argv, run_cfg *cfg) {
         OPT_OUTLEN,
         OPT_PWDLEN,
         OPT_SALTLEN,
-        OPT_NO_RAPL
+        OPT_NO_RAPL,
+        OPT_IDLE_ONLY,
+        OPT_IDLE_RATE
     };
     static const struct option longopts[] = {
         {"help", no_argument, NULL, 'h'},
@@ -560,6 +589,8 @@ static int parse_args(int argc, char **argv, run_cfg *cfg) {
         {"pwdlen", required_argument, NULL, OPT_PWDLEN},
         {"saltlen", required_argument, NULL, OPT_SALTLEN},
         {"no-rapl", no_argument, NULL, OPT_NO_RAPL},
+        {"idle-only", no_argument, NULL, OPT_IDLE_ONLY},
+        {"idle-rate", required_argument, NULL, OPT_IDLE_RATE},
         {"quiet", no_argument, NULL, 'q'},
         {NULL, 0, NULL, 0}};
     int opt;
@@ -591,6 +622,12 @@ static int parse_args(int argc, char **argv, run_cfg *cfg) {
             break;
         case OPT_NO_RAPL:
             cfg->no_rapl = 1;
+            break;
+        case OPT_IDLE_ONLY:
+            cfg->idle_only = 1;
+            break;
+        case OPT_IDLE_RATE:
+            cfg->idle_rate_arg = optarg;
             break;
         case 'n':
         case 't':
@@ -893,6 +930,39 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (cfg.idle_only) {
+        /* Standalone idle-power probe for the energy experiment: sample the
+         * per-domain package idle rate and print machine-readable lines, then
+         * exit. The experiment harness runs this before and after the timed
+         * trials to measure idle-power drift. */
+        rapl_src r;
+        double rate[RAPL_MAX_DOMAINS];
+        int i;
+        memset(&r, 0, sizeof(r));
+        memset(rate, 0, sizeof(rate));
+        if (!rapl_open(&r)) {
+            fprintf(stderr, "RAPL unavailable; cannot measure idle power\n");
+            return 1;
+        }
+        if (rapl_idle_rate(&r, rate) != 0) {
+            fprintf(stderr, "idle power sampling failed\n");
+            return 1;
+        }
+        for (i = 0; i < r.count; ++i) {
+            printf("idle_domain,%s,%.0f\n", r.name[i], rate[i]);
+            printf("idle_range,%s,%llu\n", r.name[i],
+                   (unsigned long long)r.range[i]);
+        }
+        {
+            double total = 0.0;
+            for (i = 0; i < r.count; ++i) {
+                total += rate[i];
+            }
+            printf("idle_total,%.0f\n", total);
+        }
+        return 0;
+    }
+
     pwd = (uint8_t *)malloc(cfg.pwdlen ? cfg.pwdlen : 1);
     salt = (uint8_t *)malloc(cfg.saltlen ? cfg.saltlen : 1);
     out_malloc = (uint8_t *)malloc(cfg.outlen ? cfg.outlen : 1);
@@ -919,7 +989,99 @@ int main(int argc, char **argv) {
     if (rapl.available) {
         int i;
         double idle_total = 0.0;
-        if (rapl_idle_rate(&rapl, idle_rate) != 0) {
+        if (cfg.idle_rate_arg != NULL) {
+            /* Reuse pre-measured per-domain idle rates (uJ/s) supplied by the
+             * experiment harness so every timed run is idle-corrected with the
+             * same pre-trial baseline instead of re-sampling. Rates are given
+             * as name=value pairs and matched against the detected package
+             * domains BY NAME, so they can never be misapplied to the wrong
+             * package. */
+            const char *p = cfg.idle_rate_arg;
+            int matched = 0;
+            int seen[RAPL_MAX_DOMAINS] = {0};
+            while (*p != '\0' && matched < rapl.count) {
+                const char *eq = strchr(p, '=');
+                char name[128];
+                char *end = NULL;
+                double v;
+                int d;
+                if (eq == NULL) {
+                    fprintf(stderr,
+                            "invalid --idle-rate (expected name=value): %s\n",
+                            p);
+                    rc = 1;
+                    goto done;
+                }
+                if ((size_t)(eq - p) >= sizeof(name)) {
+                    fprintf(stderr, "idle-rate domain name too long\n");
+                    rc = 1;
+                    goto done;
+                }
+                memcpy(name, p, (size_t)(eq - p));
+                name[eq - p] = '\0';
+                v = strtod(eq + 1, &end);
+                if (end == eq + 1 || !isfinite(v) || v < 0.0 ||
+                    (*end != '\0' && *end != ',')) {
+                    fprintf(stderr, "invalid idle-rate value for %s\n", name);
+                    rc = 1;
+                    goto done;
+                }
+                for (d = 0; d < rapl.count; ++d) {
+                    if (strcmp(name, rapl.name[d]) == 0) {
+                        if (seen[d]) {
+                            fprintf(stderr, "duplicate idle-rate domain: %s\n", name);
+                            rc = 1;
+                            goto done;
+                        }
+                        seen[d] = 1;
+                        idle_rate[d] = v;
+                        ++matched;
+                        break;
+                    }
+                }
+                if (d == rapl.count) {
+                    fprintf(stderr,
+                            "--idle-rate domain '%s' does not match any "
+                            "detected package domain\n", name);
+                    rc = 1;
+                    goto done;
+                }
+                p = end;
+                while (*p == ',') {
+                    ++p;
+                }
+            }
+            if (*p != '\0') {
+                fprintf(stderr,
+                        "too many --idle-rate values (max %d domains): %s\n",
+                        RAPL_MAX_DOMAINS, cfg.idle_rate_arg);
+                rc = 1;
+                goto done;
+            }
+            if (matched != rapl.count) {
+                fprintf(stderr,
+                        "--idle-rate must provide a rate for every package "
+                        "domain (got %d of %d)\n", matched, rapl.count);
+                rc = 1;
+                goto done;
+            }
+            for (i = 0; i < rapl.count; ++i) {
+                idle_total += idle_rate[i];
+            }
+            printf("RAPL package domains: %s\n", rapl.domains_label);
+            printf("Using supplied idle rates (uJ/s):");
+            for (i = 0; i < rapl.count; ++i) {
+                printf(" %s=%.0f", rapl.name[i], idle_rate[i]);
+            }
+            printf("\nTotal idle package energy rate: %.0f uJ/s\n", idle_total);
+            for (i = 0; i < rapl.count; ++i) {
+                printf("idle_range,%s,%llu\n", rapl.name[i],
+                       (unsigned long long)rapl.range[i]);
+            }
+            printf("WARNING: powercap counters cover every core in each "
+                   "package. All energy values are ESTIMATES and are not "
+                   "attributable to Argon2, even on an exclusive node.\n");
+        } else if (rapl_idle_rate(&rapl, idle_rate) != 0) {
             fprintf(stderr, "RAPL idle sampling failed; disabling RAPL\n");
             rapl.available = 0;
         } else {

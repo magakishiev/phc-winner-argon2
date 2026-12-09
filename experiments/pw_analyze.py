@@ -3,14 +3,17 @@
 
 Reads experiments/pw_results_<job>/summary.csv (one row per timed run,
 produced by experiments/pw_bench.slurm) and prints per-build aggregates and
-the paired per-round delta. The CSVs are the raw evidence; this script only
-summarizes them and does not decide whether any speedup is real.
+the paired per-round delta with the mean, median, spread, 95% Student t
+confidence interval and two-tailed paired t p-value. The CSVs are the raw
+evidence; this script summarizes them and does not decide whether any speedup
+is real.
 """
 
 import csv
-import statistics
 import sys
 import os
+
+import stats as S
 
 
 def main(dirpath):
@@ -32,19 +35,23 @@ def main(dirpath):
 
     print(f"File: {path}  ({len(rows)} timed runs of 400 hashes)")
     print(f"{'build':<10}{'n':>3}{'mean ms':>10}{'median ms':>11}"
-          f"{'min ms':>9}{'max ms':>9}")
+          f"{'sd ms':>9}{'min ms':>9}{'max ms':>9}")
     for b in sorted(per):
-        v = per[b]
-        print(f"{b:<10}{len(v):>3}{statistics.mean(v):>10.4f}"
-              f"{statistics.median(v):>11.4f}{min(v):>9.4f}{max(v):>9.4f}")
+        mean, med, sd, spread, lo, hi = S.describe(per[b])
+        print(f"{b:<10}{len(per[b]):>3}{mean:>10.4f}{med:>11.4f}"
+              f"{sd:>9.4f}{lo:>9.4f}{hi:>9.4f}")
 
     if "baseline" in per and "pw" in per:
-        base = statistics.mean(per["baseline"])
-        pw = statistics.mean(per["pw"])
-        print(f"\nmean baseline = {base:.4f} ms/hash")
-        print(f"mean pw       = {pw:.4f} ms/hash")
-        print(f"mean delta (pw - baseline) = {pw - base:+.4f} ms/hash "
-              f"({(pw / base - 1) * 100:+.2f}%)")
+        base = per["baseline"]
+        pw = per["pw"]
+        bmean, bmed, bsd, _, blo, bhi = S.describe(base)
+        pmean, pmed, psd, _, plo, phi = S.describe(pw)
+        print(f"\nbaseline:  mean={bmean:.4f} median={bmed:.4f} sd={bsd:.4f} "
+              f"spread={blo:.4f}..{bhi:.4f} ms/hash")
+        print(f"pw       :  mean={pmean:.4f} median={pmed:.4f} sd={psd:.4f} "
+              f"spread={plo:.4f}..{phi:.4f} ms/hash")
+        print(f"mean delta (pw - baseline) = {pmean - bmean:+.4f} ms/hash "
+              f"({(pmean / bmean - 1) * 100:+.2f}%)")
 
         deltas = []
         for rnd in sorted(rounds, key=int):
@@ -52,13 +59,19 @@ def main(dirpath):
             if "baseline" in rd and "pw" in rd:
                 deltas.append(rd["pw"] - rd["baseline"])
         if deltas:
+            m, sd, half, ci = S.mean_ci(deltas)
+            _, _, tstat, df, pval = S.paired_t_test(deltas)
             print(f"paired per-round deltas (pw - baseline): "
                   f"{[round(d, 4) for d in deltas]}")
-            print(f"mean paired delta = {statistics.mean(deltas):+.4f} ms/hash")
+            print(f"mean paired delta = {m:+.4f} ms/hash (sd = {sd:.4f})")
+            print(f"95% CI (Student t, df={df}) = "
+                  f"[{ci[0]:+.4f}, {ci[1]:+.4f}]")
+            print(f"paired t = {tstat:+.4f} (df={df}), "
+                  f"two-tailed p-value = {pval:.6g}")
 
         print("\nRaw measurement only. Do not claim a speedup without further")
-        print("analysis: node noise, run-to-run variance, more jobs, and")
-        print("significance testing (e.g. paired t-test / bootstrap).")
+        print("analysis: node noise, run-to-run variance, more jobs, and the")
+        print("uncertainty quantified above.")
 
     return 0
 

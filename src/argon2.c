@@ -89,6 +89,13 @@ int argon2_ctx(argon2_context *context, argon2_type type) {
     result = fill_memory_blocks(&instance);
 
     if (ARGON2_OK != result) {
+        /* On failure the instance memory is NOT freed here, preserving the
+         * original baseline behavior. The experimental persistent-workers
+         * path (src/core.c, ARGON2_EXPERIMENT_PERSISTENT_WORKERS) already
+         * joined every worker on its recoverable failure paths and then
+         * securely cleared and released instance->memory itself via the
+         * context's free callback, and it set instance->memory to NULL, so it
+         * must NOT be freed again here. */
         return result;
     }
     /* 5. Finalization */

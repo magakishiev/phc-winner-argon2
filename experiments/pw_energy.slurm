@@ -23,33 +23,31 @@ JOB="${SLURM_JOB_ID:-manual}"
 OUT="$ROOT/experiments/pw_energy_results_${JOB}"
 mkdir -p "$OUT"
 CC="${CC:-cc}"
-{
-  printf 'utc=%s\n' "$(date -u +%FT%TZ)"
-  printf 'node=%s\n' "$(hostname)"
-  printf 'slurm_job=%s\n' "$JOB"
-  printf 'partition=%s\n' "${SLURM_JOB_PARTITION:-unknown}"
-  printf 'num_tasks=%s\n' "${SLURM_NTASKS:-unknown}"
-  printf 'cpus_per_task=%s\n' "${SLURM_CPUS_PER_TASK:-unknown}"
-  printf 'allowed_cpus=%s\n' "$(grep Cpus_allowed_list /proc/self/status)"
-  printf 'cpu_model=%s\n' "$(grep -m1 'model name' /proc/cpuinfo)"
-  printf 'compiler=%s\n' "$($CC --version | head -1)"
-  printf 'commit=%s\n' "$(git rev-parse HEAD)"
-  printf 'repo=%s\n' "$(git remote get-url origin 2>/dev/null || echo unknown)"
-  printf 'core_sha256=%s\n' "$(sha256sum src/core.c | awk '{print $1}')"
-  printf 'harness_sha256=%s\n' "$(sha256sum experiments/thp_bench.c | awk '{print $1}')"
-  printf 'thp=%s\n' "$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo unknown)"
-  printf 'workload=Argon2id_v19_t3_m65536KiB_p4_out32;6_paired_rounds_400_hashes_each\n'
-} | tee "$OUT/metadata.txt"
 
-# Confirm that builds target the intended AVX2 implementation.
-"$CC" -march=native -dM -E -x c /dev/null | grep -q 'define __AVX2__' || {
+# Reproducible environment record: git commit + dirty-tree status (recorded
+# source-commit fallback for archive-based reproduction), source SHA-256,
+# compiler version, ACTUAL build flags, CPU model/topology, affinity and
+# frequency observations, kernel, NUMA, THP, and Slurm accounting fields.
+experiments/record_env.sh "$OUT" "$JOB"
+{
+  printf 'workload=Argon2id_v19_t3_m65536KiB_p4_out32;6_paired_rounds_400_hashes_each\n'
+} >> "$OUT/metadata.txt"
+
+# Confirm that builds target the intended AVX2 implementation. The preprocessor
+# dump is written to a file before grep: `grep -q` under `set -o pipefail`
+# terminates the pipe early and would make the probe fail even on success.
+if ! "$CC" -march=native -dM -E -x c /dev/null > "$OUT/avx2_dump.txt" 2>/dev/null; then
+  echo 'ERROR: failed to run the compiler preprocessor for the AVX2 probe.' >&2; exit 1;
+fi
+if ! grep -q 'define __AVX2__' "$OUT/avx2_dump.txt"; then
   echo 'ERROR: native compiler target lacks AVX2.' >&2; exit 1;
-}
+fi
 
 # Rebuild both in one node allocation. The macro is the only intended change.
 make -C experiments clean > "$OUT/clean.log" 2>&1
 make -C experiments thp_bench thp_bench_pw digest_check digest_check_pw \
   > "$OUT/build.log" 2>&1
+make -C experiments flags > "$OUT/build_flags.txt"
 sha256sum experiments/thp_bench experiments/thp_bench_pw > "$OUT/binary_sha256.txt"
 
 # Correctness gate before energy measurements.

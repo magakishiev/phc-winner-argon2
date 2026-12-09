@@ -42,29 +42,35 @@ cd "$ROOT"
 JOB="${SLURM_JOB_ID:-manual}"
 OUT="$ROOT/experiments/pw_results_${JOB}"
 mkdir -p "$OUT"
+CC="${CC:-cc}"
+
+# Reproducible environment record: git commit + dirty-tree status (with a
+# recorded source commit fallback for archive-based reproduction without a
+# .git directory), source SHA-256, compiler version, ACTUAL build flags, CPU
+# model/topology, CPU affinity and frequency observations, kernel, NUMA, THP
+# policy, and Slurm allocation/energy-accounting fields.
+experiments/record_env.sh "$OUT" "$JOB"
 
 {
-  echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "node=$(hostname)"
-  echo "kernel=$(uname -r)"
-  echo "cpu_model=$(grep -m1 'model name' /proc/cpuinfo)"
-  echo "cpu_sockets=$(grep 'physical id' /proc/cpuinfo | sort -u | wc -l)"
-  echo "cpu_cores=$(grep -c '^processor' /proc/cpuinfo)"
-  echo "allowed_cpu=$(grep Cpus_allowed_list /proc/self/status)"
-  echo "thp=$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo unknown)"
-  echo "source_commit=$(git rev-parse HEAD)"
-  echo "repo=$(git remote get-url origin 2>/dev/null || echo unknown)"
-  echo "compiler=$(${CC:-cc} --version | head -1)"
   echo "workload=Argon2id v19,t3,m65536KiB,p4,out32,400_hashes_per_build_per_round,6_rounds"
-} | tee "$OUT/metadata.txt"
+} >> "$OUT/metadata.txt"
 
-CC="${CC:-cc}"
 # Aion's AMD EPYC 7H12 should expose AVX2; fail safely otherwise so that the
 # baseline is never silently compared without the intended SIMD path.
-if ! "$CC" -march=native -dM -E -x c /dev/null | grep -q 'define __AVX2__'; then
+# The preprocessor dump is written to a file BEFORE grep: `grep -q` closes the
+# pipe as soon as it finds a match, and under `set -o pipefail` that would
+# report the whole pipeline as failed even on success (early termination).
+if ! "$CC" -march=native -dM -E -x c /dev/null > "$OUT/avx2_dump.txt" 2>/dev/null; then
+  echo "ERROR: failed to run the compiler preprocessor for the AVX2 probe." >&2
+  exit 1
+fi
+if ! grep -q 'define __AVX2__' "$OUT/avx2_dump.txt"; then
   echo "ERROR: -march=native does not enable AVX2 on this node." >&2
   exit 1
 fi
+{
+  echo "avx2_probe=$(grep 'define __AVX2__' "$OUT/avx2_dump.txt" | head -1)"
+} >> "$OUT/metadata.txt"
 
 echo "== make test (baseline, no macro) =="
 make test > "$OUT/make-test-baseline.log" 2>&1
@@ -75,9 +81,11 @@ CFLAGS="-DARGON2_EXPERIMENT_PERSISTENT_WORKERS" make test > "$OUT/make-test-pw.l
 echo "== building experiment binaries (identical flags, macro is the only difference) =="
 make -C experiments clean > /dev/null
 make -C experiments > "$OUT/build.log" 2>&1
+make -C experiments flags > "$OUT/build_flags.txt"
 sha256sum experiments/thp_bench experiments/thp_bench_pw \
           experiments/digest_check experiments/digest_check_pw \
-          experiments/digest_check_pwdbg > "$OUT/binary_sha256.txt"
+          experiments/digest_check_pwdbg experiments/digest_check_pwinj \
+          experiments/fail_cleanup_test > "$OUT/binary_sha256.txt"
 
 echo "== digest verification across parameter sets =="
 experiments/digest_check       > "$OUT/digest_base.out"    2> "$OUT/digest_base.err"
@@ -97,6 +105,14 @@ if ! grep -q 'experimental persistent workers active' "$OUT/digest_pwdbg.err"; t
   exit 1
 fi
 echo "digest_check: baseline == persistent-workers across $(grep -c ' rc=0 ' "$OUT/digest_base.out") cases (identical)"
+
+echo "== controlled failure-injection tests (no-deadlock, bounded waits) =="
+if ! bash experiments/pw_fault_tests.sh "$OUT/fault_tests" > "$OUT/fault_tests.log" 2>&1; then
+  echo "ERROR: failure-injection tests failed" >&2
+  cat "$OUT/fault_tests.log" >&2
+  exit 1
+fi
+cat "$OUT/fault_tests.log"
 
 echo "== smoke runs and digest anchoring =="
 ARGS=( --variant malloc --no-rapl --m-cost 65536 --t-cost 3 --lanes 4 --outlen 32 )
