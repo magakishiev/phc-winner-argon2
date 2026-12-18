@@ -1,0 +1,62 @@
+Aion Argon2id persistent-worker energy experiment (v2, EXCLUSIVE node)
+SMOKE TEST ONLY: do not use as final effect estimate
+One experimental unit = 400 hashes, fixed t=3 m=65536KiB p=4.
+2 paired rounds (balanced AB/BA).
+Energy = BOTH FULL CPU PACKAGE RAPL domains over the reserved node.
+Idle-corrected values: raw minus pre-trial (or mean pre/post) idle power.
+Negative corrected values are NOT forced to zero.
+
+Idle package power: before=177496701 uJ/s, after=177864723 uJ/s (drift +368022 uJ/s)
+
+Time per hash [ms/hash] (timing):
+  n_pairs=2
+  baseline:  mean=31.22067 median=31.22067 sd=0.06174 spread=31.17702..31.26433
+  optimized: mean=30.23473 median=30.23473 sd=0.32911 spread=30.00201..30.46745
+  paired optimized-minus-baseline diffs = -0.70957, -1.26232
+  mean paired delta = -0.98595  (sd of diffs = 0.39085)
+  95% CI (Student t, df=1) = [-4.49762, +2.52573]  halfwidth = 3.51168
+  paired t = -3.5674 (df=1), two-tailed p-value = 0.173988
+  time change = -3.16% of baseline
+  uncertainty includes zero -> no demonstrated difference.
+
+Raw package energy (both packages, whole node) [J / 1000 hashes] (rapl):
+  n_pairs=2
+  baseline:  mean=6082.95914 median=6082.95914 sd=28.43944 spread=6062.84942..6103.06886
+  optimized: mean=5892.52639 median=5892.52639 sd=69.44411 spread=5843.42198..5941.63079
+  paired optimized-minus-baseline diffs = -121.21863, -259.64688
+  mean paired delta = -190.43275  (sd of diffs = 97.88355)
+  95% CI (Student t, df=1) = [-1069.88158, +689.01607]  halfwidth = 879.44883
+  paired t = -2.7514 (df=1), two-tailed p-value = 0.221934
+  whole-package / reserved-node RAPL; NOT causal energy attribution.
+  uncertainty includes zero -> no demonstrated difference.
+
+Idle-corrected package energy (pre-trial idle rate) [J / 1000 hashes] (rapl):
+  n_pairs=2
+  baseline:  mean=541.39239 median=541.39239 sd=17.48079 spread=529.03161..553.75318
+  optimized: mean=525.96200 median=525.96200 sd=11.02761 spread=518.16430..533.75969
+  paired optimized-minus-baseline diffs = +4.72808, -35.58888
+  mean paired delta = -15.43040  (sd of diffs = 28.50840)
+  95% CI (Student t, df=1) = [-271.56822, +240.70742]  halfwidth = 256.13782
+  paired t = -0.7655 (df=1), two-tailed p-value = 0.584084
+  whole-package / reserved-node RAPL; NOT causal energy attribution.
+  uncertainty includes zero -> no demonstrated difference.
+
+Idle-corrected package energy (mean pre/post idle rate) [J / 1000 hashes] (rapl):
+  n_pairs=2
+  baseline:  mean=535.64739 median=535.64739 sd=17.46925 spread=523.29477..548.00002
+  optimized: mean=520.39849 median=520.39849 sd=10.96721 spread=512.64350..528.15348
+  paired optimized-minus-baseline diffs = +4.85872, -35.35652
+  mean paired delta = -15.24890  (sd of diffs = 28.43646)
+  95% CI (Student t, df=1) = [-270.74040, +240.24260]  halfwidth = 255.49150
+  paired t = -0.7584 (df=1), two-tailed p-value = 0.58694
+  whole-package / reserved-node RAPL; NOT causal energy attribution.
+  uncertainty includes zero -> no demonstrated difference.
+
+Limitations:
+  - Exclusive-node two-package RAPL is NOT total facility energy and
+    does NOT eliminate RAPL model uncertainty (counter range, kernel
+    and I/O activity, idle leakage, frequency and temperature drift).
+  - An energy difference is credible only if reproducible across
+    independent jobs and attributable after the caveats above.
+  - The pairs come from ONE job; CPU frequency and idle-power drift
+    may violate the independent-pair assumption.

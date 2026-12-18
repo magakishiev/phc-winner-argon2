@@ -1,0 +1,54 @@
+{
+  "source": "offline accounting snapshot",
+  "allocation": {
+    "JobIDRaw": "16656507",
+    "JobName": "argon2-pw-energy-v2",
+    "State": "COMPLETED",
+    "ElapsedRaw": "476",
+    "AllocCPUS": "128",
+    "AllocNodes": "1",
+    "NodeList": "aion-0320",
+    "Partition": "batch",
+    "ReqMem": "4G",
+    "MaxRSS": "",
+    "ConsumedEnergyRaw": ""
+  },
+  "step_records": [],
+  "energy_J": null,
+  "energy_type": "unavailable",
+  "operational_g": null,
+  "note": "Do not sum parent and steps. A job ID alone does not determine delivered work, data movement, node-energy scope, or embodied allocation. Unknown is not zero.",
+  "paired": {
+    "paired_rounds": 16,
+    "AB_rounds": 8,
+    "BA_rounds": 8,
+    "idle_W": 178.120135,
+    "metrics": {
+      "seconds_per_FU": {
+        "baseline": 35.82910484375,
+        "optimized": 34.8192290625,
+        "saving": 1.009875781249999,
+        "paired_sd": 0.18133672888376973
+      },
+      "raw_package_J_per_FU": {
+        "baseline": 6919.55526828125,
+        "optimized": 6726.4042659375,
+        "saving": 193.15100234375,
+        "paired_sd": 35.87971123126086
+      },
+      "corrected_package_J_per_FU": {
+        "baseline": 537.670276583346,
+        "optimized": 524.3984847290762,
+        "saving": 13.27179185426968,
+        "paired_sd": 7.076146838501219
+      },
+      "conditional_reserved_g_per_FU": {
+        "baseline": 0.7024103791136772,
+        "optimized": 0.6826830730551845,
+        "saving": 0.01972730605849273,
+        "paired_sd": 0.0035737313593581605
+      }
+    }
+  },
+  "paired_scope": "paired benchmark CSV; reservation scenario assumes full node, released at completion; not a whole-job meter"
+}

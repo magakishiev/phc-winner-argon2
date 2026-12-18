@@ -288,8 +288,559 @@ static void *fill_segment_thr(void *thread_data)
     return 0;
 }
 
+#if defined(ARGON2_EXPERIMENT_PERSISTENT_WORKERS) && defined(__linux__) && \
+    !defined(_WIN32) && !defined(ARGON2_NO_THREADS) && !defined(GENKAT)
+
+/*
+ * Linux-only experimental optimization (disabled unless
+ * -DARGON2_EXPERIMENT_PERSISTENT_WORKERS is passed and the platform is
+ * Linux with POSIX threads):
+ *
+ * The original fill_memory_blocks_mt() creates and joins a pthread for
+ * every (pass, slice, lane) triple; for the t=3, p=4 workload that is 48
+ * pthread_create()+join() pairs per hash. This experimental variant, for
+ * the lanes == threads >= 2 case only, creates the worker threads once per
+ * hash. Each worker owns one lane and runs all passes and all slices of
+ * that lane, waiting on a reusable barrier after every slice so that no
+ * lane can read a not-yet-written segment of another lane. The set of
+ * fill_segment() calls, and therefore the computation and the digest, is
+ * byte-identical to the original.
+ *
+ * The thread pool is created inside fill_memory_blocks_mt_persistent()
+ * and every worker is joined before the function returns, so no thread
+ * outlives a single hash.
+ *
+ * Lifecycle and failure policy:
+ *
+ * 1. Startup gate. Workers do not enter the compute loop until every worker
+ *    has been spawned and is waiting at a gate barrier. The main thread
+ *    creates all threads, then participates once in the gate. Only after the
+ *    gate releases does any worker run fill_segment(), so a partially
+ *    spawned pool can never begin a compute round that could not complete.
+ *
+ * 2. Partial spawn. If pthread_create() fails after some workers have
+ *    started, the main thread breaks both barriers (waking every started
+ *    worker), joins everything that started, and returns ARGON2_THREAD_FAIL.
+ *    The started workers are all either waiting at the gate or, if the gate
+ *    already released, waiting at the sync barrier; breaking wakes them all,
+ *    so joining them cannot deadlock.
+ *
+ * 3. Bounded barrier wait. Every barrier wait uses pthread_cond_timedwait()
+ *    against CLOCK_MONOTONIC with a default 30 s budget
+ *    (ARGON2_EXP_BARRIER_TIMEOUT_SEC). If a worker's pthread_mutex_lock()
+ *    fails before it can mark the barrier failed or wake the others, the
+ *    remaining workers cannot be woken by that worker; the bounded wait
+ *    releases them instead of stranding them. NOTE: the timed wait bounds
+ *    only the condition wait of the remaining participants. It is NOT a
+ *    bound for every possible mutex failure: a failed pthread_mutex_unlock()
+ *    or pthread_cond_broadcast() (or a lock that is never released because
+ *    the holder is cancelled inside pthread_cond_timedwait) leaves the mutex
+ *    locked and cannot be recovered by any waiter, so those are treated as
+ *    unrecoverable and fail-stop (see 4 and 5).
+ *
+ * 4. Synchronization error checks. Every return code of pthread_mutex_lock,
+ *    pthread_cond_timedwait, pthread_cond_broadcast, pthread_mutex_unlock,
+ *    pthread_cond_destroy and pthread_mutex_destroy is checked. A failed
+ *    broadcast, unlock or destroy is unrecoverable (the mutex may stay
+ *    locked, or a waiter may still be using the object) and triggers a
+ *    documented fail-stop: a diagnostic is printed and the process aborts
+ *    rather than returning success or freeing shared state under a live
+ *    thread.
+ *
+ * 5. Join. argon2_thread_join() is retried on EINTR. A permanent join
+ *    failure means the function cannot prove the worker has terminated and
+ *    cannot prove the worker is not still accessing shared memory. The code
+ *    therefore never reports success after an interrupted computation and
+ *    never cancels a worker (cancelling a thread inside
+ *    pthread_cond_timedwait without a cleanup handler can leave the mutex
+ *    locked): it prints a diagnostic and aborts (fail-stop). The instance
+ *    memory is not freed by the caller afterwards because the process is
+ *    already terminating.
+ *
+ * Every recoverable failure above is reported as ARGON2_THREAD_FAIL (or
+ * ARGON2_MEMORY_ALLOCATION_ERROR for the impossible allocation failures).
+ * On those recoverable paths all workers have been joined, so the function
+ * securely clears and releases the Argon2 instance memory (via the context's
+ * free callback) before returning; finalize() is not reached, so nothing is
+ * freed twice. No POSIX error is silently ignored.
+ *
+ * GENKAT is explicitly excluded: the KAT driver prints the memory contents
+ * between passes from the main thread, which is only possible with the
+ * original join-per-slice scheduling. Keeping the original path for GENKAT
+ * builds keeps the stored KAT files byte-identical.
+ */
+
+#include <errno.h>
+#include <time.h>
+
+#define ARGON2_EXP_BARRIER_TIMEOUT_DEFAULT 30
+#define ARGON2_EXP_BARRIER_TIMEOUT_MAX 600
+
+#ifdef ARGON2_EXPERIMENT_TEST_HOOKS
+/* Controlled failure injection for the automated fault tests. Values are read
+ * from the environment once per hash, so a test can force:
+ *   - pthread_create() to fail at a specific worker index
+ *     (ARGON2_PW_FAIL_CREATE_AT);
+ *   - a sync-barrier wait to fail exactly as a pthread_mutex_lock() failure
+ *     would (ARGON2_PW_FAIL_SYNC_AT);
+ *   - a worker's startup-gate wait to fail (ARGON2_PW_FAIL_WORKER_GATE);
+ *   - the main thread's startup-gate wait to fail (ARGON2_PW_FAIL_MAIN_GATE);
+ *   - a pthread_join() to fail permanently, which triggers the intentional
+ *     fail-stop path (ARGON2_PW_FAIL_JOIN_AT). */
+static long g_inject_fail_create_at = -1;
+static long g_inject_fail_sync_at = -1;
+static long g_inject_sync_calls = 0;
+static long g_inject_fail_gate_at = -1;
+static long g_inject_gate_calls = 0;
+static long g_inject_fail_main_gate = 0;
+static long g_inject_fail_join_at = -1;
+#endif
+
+typedef struct Argon2_exp_barrier_t {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    unsigned count;
+    unsigned participants;
+    unsigned epoch;
+    int failed;
+    int is_sync;      /* 1 = per-slice sync barrier, 0 = startup gate */
+    long timeout_ns;  /* one-wait budget, CLOCK_MONOTONIC */
+} argon2_exp_barrier;
+
+typedef struct Argon2_exp_worker_t {
+    argon2_instance_t *instance;
+    argon2_exp_barrier *gate;
+    argon2_exp_barrier *barrier;
+    uint32_t lane;
+    int sync_error;
+} argon2_exp_worker_data;
+
+static long argon2_exp_env_long(const char *name, long dflt) {
+    const char *e = getenv(name);
+    char *end = NULL;
+    long v;
+    if (e == NULL || *e == '\0') {
+        return dflt;
+    }
+    v = strtol(e, &end, 10);
+    if (end == e || *end != '\0') {
+        return dflt;
+    }
+    return v;
+}
+
+static int argon2_exp_barrier_init(argon2_exp_barrier *b, unsigned n,
+                                   int is_sync) {
+    pthread_condattr_t attr;
+    long timeout_s;
+    int r;
+    memset(b, 0, sizeof(*b));
+    if (pthread_mutex_init(&b->mutex, NULL) != 0) {
+        return -1;
+    }
+    r = pthread_condattr_init(&attr);
+    if (r != 0) {
+        pthread_mutex_destroy(&b->mutex);
+        return -1;
+    }
+    r = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (r != 0) {
+        pthread_condattr_destroy(&attr);
+        pthread_mutex_destroy(&b->mutex);
+        return -1;
+    }
+    r = pthread_cond_init(&b->cond, &attr);
+    pthread_condattr_destroy(&attr);
+    if (r != 0) {
+        pthread_mutex_destroy(&b->mutex);
+        return -1;
+    }
+    b->participants = n;
+    b->is_sync = is_sync;
+    timeout_s = argon2_exp_env_long("ARGON2_EXP_BARRIER_TIMEOUT_SEC",
+                                    ARGON2_EXP_BARRIER_TIMEOUT_DEFAULT);
+    if (timeout_s < 1 || timeout_s > ARGON2_EXP_BARRIER_TIMEOUT_MAX) {
+        timeout_s = ARGON2_EXP_BARRIER_TIMEOUT_DEFAULT;
+    }
+    b->timeout_ns = timeout_s * 1000000000L;
+    return 0;
+}
+
+/* Fail-stop for unrecoverable synchronization failures: print a diagnostic and
+ * abort. Used when a failed broadcast/unlock/destroy could leave the mutex
+ * locked or a thread still using a freed object, so no waiter's timed wait can
+ * recover, and returning would free shared data under a live thread. */
+static void argon2_exp_failstop(const char *why) {
+    fprintf(stderr,
+            "argon2: unrecoverable pthread synchronization failure (%s); "
+            "aborting (fail-stop)\n", why);
+    abort();
+}
+
+/* Mark the barrier failed and wake all waiters. The caller must hold
+ * b->mutex. Returns -1. A failed broadcast or unlock is unrecoverable
+ * (fail-stop), because the mutex may stay locked and no bounded wait can
+ * help threads that then block on the lock itself. */
+static int argon2_exp_barrier_abort_all(argon2_exp_barrier *b,
+                                        const char *why) {
+    b->failed = 1;
+    b->count = 0;
+    if (pthread_cond_broadcast(&b->cond) != 0 ||
+        pthread_mutex_unlock(&b->mutex) != 0) {
+        argon2_exp_failstop(why);
+    }
+    return -1;
+}
+
+static void argon2_exp_barrier_destroy(argon2_exp_barrier *b) {
+    /* Destruction happens only after every participant has been joined, so a
+     * failure here means a thread is still using the object. */
+    if (pthread_cond_destroy(&b->cond) != 0 ||
+        pthread_mutex_destroy(&b->mutex) != 0) {
+        argon2_exp_failstop("barrier destroy");
+    }
+}
+
+/* Reusable barrier with a bounded wait. On a real synchronization failure, or
+ * on timeout, the barrier is marked failed and every waiter is woken and
+ * released, so no thread can block forever. A failed broadcast or unlock is
+ * unrecoverable (fail-stop). */
+static int argon2_exp_barrier_wait(argon2_exp_barrier *b) {
+    unsigned epoch;
+    struct timespec deadline;
+    int r;
+
+#ifdef ARGON2_EXPERIMENT_TEST_HOOKS
+    if (b->is_sync && g_inject_fail_sync_at >= 0) {
+        long n = __atomic_fetch_add(&g_inject_sync_calls, 1, __ATOMIC_RELAXED);
+        if (n == g_inject_fail_sync_at) {
+            /* Simulate a pthread_mutex_lock() failure: the worker cannot mark
+             * the barrier failed or wake the others, so the bounded wait below
+             * is what releases the remaining workers instead of stranding
+             * them. */
+            return -1;
+        }
+    }
+    if (!b->is_sync && g_inject_fail_gate_at >= 0) {
+        long n = __atomic_fetch_add(&g_inject_gate_calls, 1, __ATOMIC_RELAXED);
+        if (n == g_inject_fail_gate_at) {
+            /* Simulate a worker's pthread_mutex_lock() failure at the startup
+             * gate; the main thread's bounded gate wait times out and breaks
+             * the gate. */
+            return -1;
+        }
+    }
+#endif
+
+    if (pthread_mutex_lock(&b->mutex) != 0) {
+        /* Unrecoverable from here for this caller: it cannot mark the barrier
+         * failed or wake the waiters. The bounded wait in the remaining
+         * participants is what releases them instead of stranding them. */
+        return -1;
+    }
+    if (b->failed) {
+        if (pthread_mutex_unlock(&b->mutex) != 0) {
+            argon2_exp_failstop("unlock (failed barrier)");
+        }
+        return -1;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+        return argon2_exp_barrier_abort_all(b, "clock_gettime");
+    }
+    deadline.tv_sec += b->timeout_ns / 1000000000L;
+    deadline.tv_nsec += b->timeout_ns % 1000000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_nsec -= 1000000000L;
+        deadline.tv_sec += 1;
+    }
+    epoch = b->epoch;
+    ++b->count;
+    if (b->count == b->participants) {
+        b->count = 0;
+        ++b->epoch;
+        if (pthread_cond_broadcast(&b->cond) != 0 ||
+            pthread_mutex_unlock(&b->mutex) != 0) {
+            argon2_exp_failstop("broadcast/unlock (last arrival)");
+        }
+        return 0;
+    }
+    while (epoch == b->epoch) {
+        r = pthread_cond_timedwait(&b->cond, &b->mutex, &deadline);
+        if (r == ETIMEDOUT) {
+            /* A participant vanished without marking the barrier failed.
+             * Break the barrier so every waiter can leave and be joined. */
+            return argon2_exp_barrier_abort_all(b, "barrier timeout");
+        }
+        if (r != 0 && r != EINTR) {
+            return argon2_exp_barrier_abort_all(b, "cond_timedwait");
+        }
+        if (b->failed) {
+            if (pthread_mutex_unlock(&b->mutex) != 0) {
+                argon2_exp_failstop("unlock (failed barrier, waiter)");
+            }
+            return -1;
+        }
+    }
+    if (pthread_mutex_unlock(&b->mutex) != 0) {
+        argon2_exp_failstop("unlock (epoch released)");
+    }
+    return 0;
+}
+
+/* Force all blocked waiters to fail and leave. Used when a worker could not
+ * be spawned so that the already-running workers are released and can be
+ * joined instead of waiting forever for the missing participant. If the
+ * mutex cannot be locked here, the bounded barrier wait is the fallback that
+ * still releases the waiters. A failed broadcast or unlock is unrecoverable
+ * (fail-stop). */
+static void argon2_exp_barrier_break(argon2_exp_barrier *b) {
+    if (pthread_mutex_lock(&b->mutex) != 0) {
+        return;
+    }
+    b->failed = 1;
+    b->count = 0;
+    if (pthread_cond_broadcast(&b->cond) != 0 ||
+        pthread_mutex_unlock(&b->mutex) != 0) {
+        argon2_exp_failstop("break broadcast/unlock");
+    }
+}
+
+static void *fill_lane_thr(void *thread_data) {
+    argon2_exp_worker_data *data = (argon2_exp_worker_data *)thread_data;
+    argon2_instance_t *instance = data->instance;
+    uint32_t r, s;
+
+    /* Startup gate: no worker runs fill_segment() until every worker has been
+     * spawned, so a partial spawn cannot start a compute round. */
+    if (argon2_exp_barrier_wait(data->gate) != 0) {
+        data->sync_error = 1;
+        argon2_thread_exit();
+    }
+    for (r = 0; r < instance->passes; ++r) {
+        for (s = 0; s < ARGON2_SYNC_POINTS; ++s) {
+            argon2_position_t position;
+            position.pass = r;
+            position.lane = data->lane;
+            position.slice = (uint8_t)s;
+            position.index = 0;
+            fill_segment(instance, position);
+            if (argon2_exp_barrier_wait(data->barrier) != 0) {
+                data->sync_error = 1;
+                argon2_thread_exit();
+            }
+        }
+    }
+    argon2_thread_exit();
+    return 0;
+}
+
+/* Join threads [start, end). EINTR is retried. A permanent join failure is
+ * treated as unrecoverable: the worker may still be running and accessing
+ * shared memory, and the code cannot prove otherwise. It therefore does NOT
+ * cancel the worker (cancelling a thread blocked in pthread_cond_timedwait
+ * without a cleanup handler can leave the barrier mutex locked) and does NOT
+ * report success after an interrupted computation; it prints a diagnostic and
+ * aborts (fail-stop). */
+static void argon2_exp_join_range(argon2_thread_handle_t *thread,
+                                  unsigned start, unsigned end) {
+    unsigned i = start;
+    while (i < end) {
+        int r;
+#ifdef ARGON2_EXPERIMENT_TEST_HOOKS
+        if (g_inject_fail_join_at >= 0 && (long)i == g_inject_fail_join_at) {
+            /* Simulated permanent pthread_join failure, used to exercise the
+             * intentional fail-stop path in a subprocess. */
+            fprintf(stderr,
+                    "argon2: injected pthread_join failure at worker %u\n", i);
+            r = -1;
+        } else {
+            do {
+                r = argon2_thread_join(thread[i]);
+            } while (r == EINTR);
+        }
+#else
+        do {
+            r = argon2_thread_join(thread[i]);
+        } while (r == EINTR);
+#endif
+        if (r != 0) {
+            fprintf(stderr,
+                    "argon2: unrecoverable pthread_join(%u) failure (%d); "
+                    "aborting (fail-stop)\n", i, r);
+            abort();
+        }
+        ++i;
+    }
+}
+
+static int fill_memory_blocks_mt_persistent(argon2_instance_t *instance) {
+    uint32_t l;
+    uint32_t spawned = 0;
+    argon2_thread_handle_t *thread = NULL;
+    argon2_exp_worker_data *thr_data = NULL;
+    argon2_exp_barrier gate;
+    argon2_exp_barrier sync;
+    int rc = ARGON2_OK;
+    int gate_ok = 0;
+    int sync_ok = 0;
+    int spawn_rc = ARGON2_OK;
+
+#ifdef ARGON2_EXPERIMENT_PERSISTENT_WORKERS_DEBUG
+    fprintf(stderr,
+            "argon2: experimental persistent workers active (lanes=%u)\n",
+            (unsigned)instance->lanes);
+#endif
+#ifdef ARGON2_EXPERIMENT_TEST_HOOKS
+    g_inject_fail_create_at =
+        argon2_exp_env_long("ARGON2_PW_FAIL_CREATE_AT", -1);
+    g_inject_fail_sync_at = argon2_exp_env_long("ARGON2_PW_FAIL_SYNC_AT", -1);
+    g_inject_sync_calls = 0;
+    g_inject_fail_gate_at =
+        argon2_exp_env_long("ARGON2_PW_FAIL_WORKER_GATE", -1);
+    g_inject_gate_calls = 0;
+    g_inject_fail_main_gate =
+        argon2_exp_env_long("ARGON2_PW_FAIL_MAIN_GATE", 0);
+    g_inject_fail_join_at = argon2_exp_env_long("ARGON2_PW_FAIL_JOIN_AT", -1);
+#endif
+
+    /* This variant is only used for the one-worker-per-lane case. */
+    if (instance->lanes < 2 || instance->lanes != instance->threads) {
+        rc = ARGON2_THREAD_FAIL;
+        goto fail;
+    }
+
+    thread = calloc(instance->lanes, sizeof(argon2_thread_handle_t));
+    if (thread == NULL) {
+        rc = ARGON2_MEMORY_ALLOCATION_ERROR;
+        goto fail;
+    }
+    thr_data = calloc(instance->lanes, sizeof(argon2_exp_worker_data));
+    if (thr_data == NULL) {
+        rc = ARGON2_MEMORY_ALLOCATION_ERROR;
+        goto fail;
+    }
+    /* The gate has one extra participant: the main thread, which releases it
+     * once after all workers have been spawned. */
+    if (argon2_exp_barrier_init(&gate, (unsigned)instance->lanes + 1, 0) !=
+        0) {
+        rc = ARGON2_THREAD_FAIL;
+        goto fail;
+    }
+    gate_ok = 1;
+    if (argon2_exp_barrier_init(&sync, (unsigned)instance->lanes, 1) != 0) {
+        rc = ARGON2_THREAD_FAIL;
+        goto fail;
+    }
+    sync_ok = 1;
+
+    for (l = 0; l < instance->lanes; ++l) {
+        thr_data[l].instance = instance;
+        thr_data[l].gate = &gate;
+        thr_data[l].barrier = &sync;
+        thr_data[l].lane = l;
+        thr_data[l].sync_error = 0;
+#ifdef ARGON2_EXPERIMENT_TEST_HOOKS
+        if (g_inject_fail_create_at == (long)l) {
+            fprintf(stderr,
+                    "argon2: injected pthread_create failure at worker %u\n",
+                    (unsigned)l);
+            spawn_rc = ARGON2_THREAD_FAIL;
+            break;
+        }
+#endif
+        if (argon2_thread_create(&thread[l], &fill_lane_thr,
+                                 (void *)&thr_data[l])) {
+            fprintf(stderr, "argon2: pthread_create(%u) failed\n",
+                    (unsigned)l);
+            spawn_rc = ARGON2_THREAD_FAIL;
+            break;
+        }
+        ++spawned;
+    }
+
+    if (spawn_rc != ARGON2_OK) {
+        /* Some workers may be waiting at the gate or, if the gate already
+         * released, at the sync barrier. Break both and join everything that
+         * started. */
+        argon2_exp_barrier_break(&gate);
+        argon2_exp_barrier_break(&sync);
+        argon2_exp_join_range(thread, 0, spawned);
+        rc = ARGON2_THREAD_FAIL;
+        goto fail;
+    }
+
+    /* All workers are alive and waiting at the gate. Release them. */
+#ifdef ARGON2_EXPERIMENT_TEST_HOOKS
+    if (g_inject_fail_main_gate) {
+        /* Simulate a pthread_mutex_lock() failure in the MAIN thread's gate
+         * wait: the gate is broken, every spawned worker is joined, and the
+         * instance memory is released below. */
+        fprintf(stderr, "argon2: injected main-thread gate failure\n");
+        argon2_exp_barrier_break(&gate);
+        argon2_exp_barrier_break(&sync);
+        argon2_exp_join_range(thread, 0, (unsigned)instance->lanes);
+        rc = ARGON2_THREAD_FAIL;
+    } else
+#endif
+    if (argon2_exp_barrier_wait(&gate) != 0) {
+        /* A worker failed during the gate (e.g. a real mutex/lock failure).
+         * Release both barriers and join every spawned worker before the
+         * synchronization objects are destroyed and the worker data freed. */
+        argon2_exp_barrier_break(&gate);
+        argon2_exp_barrier_break(&sync);
+        argon2_exp_join_range(thread, 0, (unsigned)instance->lanes);
+        rc = ARGON2_THREAD_FAIL;
+    } else {
+        argon2_exp_join_range(thread, 0, (unsigned)instance->lanes);
+        for (l = 0; l < instance->lanes; ++l) {
+            if (thr_data[l].sync_error) {
+                rc = ARGON2_THREAD_FAIL;
+            }
+        }
+    }
+
+fail:
+    /* Every recoverable path above has joined all spawned workers before this
+     * point, so it is safe to destroy the synchronization objects and free
+     * the worker data. */
+    if (sync_ok) {
+        argon2_exp_barrier_destroy(&sync);
+    }
+    if (gate_ok) {
+        argon2_exp_barrier_destroy(&gate);
+    }
+    if (thread != NULL) {
+        free(thread);
+    }
+    if (thr_data != NULL) {
+        free(thr_data);
+    }
+    if (rc != ARGON2_OK && instance->memory != NULL &&
+        instance->context_ptr != NULL) {
+        /* Recoverable experimental failure: securely wipe and release the
+         * Argon2 instance memory through the context's free callback
+         * (custom allocators included). finalize() is not reached because
+         * argon2_ctx returns the error first, so nothing is freed twice. */
+        free_memory(instance->context_ptr, (uint8_t *)instance->memory,
+                    instance->memory_blocks, sizeof(block));
+        instance->memory = NULL;
+    }
+    return rc;
+}
+
+#endif /* ARGON2_EXPERIMENT_PERSISTENT_WORKERS */
+
 /* Multi-threaded version for p > 1 case */
 static int fill_memory_blocks_mt(argon2_instance_t *instance) {
+#if defined(ARGON2_EXPERIMENT_PERSISTENT_WORKERS) && defined(__linux__) && \
+    !defined(_WIN32) && !defined(ARGON2_NO_THREADS) && !defined(GENKAT)
+    /* Experimental: one persistent worker per lane for the lanes == threads
+     * case (e.g. the t=3, m=65536 KiB, p=4 workload). Any unsupported
+     * configuration falls through to the original implementation. */
+    if (instance->lanes == instance->threads && instance->lanes >= 2) {
+        return fill_memory_blocks_mt_persistent(instance);
+    }
+#endif
     uint32_t r, s;
     argon2_thread_handle_t *thread = NULL;
     argon2_thread_data *thr_data = NULL;

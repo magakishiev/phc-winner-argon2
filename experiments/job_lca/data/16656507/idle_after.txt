@@ -1,0 +1,5 @@
+idle_domain,package-1,86880756
+idle_range,package-1,65532610987
+idle_domain,package-0,91183273
+idle_range,package-0,65532610987
+idle_total,178064029

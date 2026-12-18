@@ -1,0 +1,61 @@
+Aion Argon2id persistent-worker energy experiment (v2, EXCLUSIVE node)
+One experimental unit = 400 hashes, fixed t=3 m=65536KiB p=4.
+16 paired rounds (balanced AB/BA).
+Energy = BOTH FULL CPU PACKAGE RAPL domains over the reserved node.
+Idle-corrected values: raw minus pre-trial (or mean pre/post) idle power.
+Negative corrected values are NOT forced to zero.
+
+Idle package power: before=178176241 uJ/s, after=178064029 uJ/s (drift -112212 uJ/s)
+
+Time per hash [ms/hash] (timing):
+  n_pairs=16
+  baseline:  mean=35.82910 median=35.78167 sd=0.12380 spread=35.66132..36.06325
+  optimized: mean=34.81923 median=34.72870 sd=0.16288 spread=34.68418..35.12356
+  paired optimized-minus-baseline diffs = -0.99483, -0.92926, -1.21199, -0.64878, -0.67807, -1.13924, -1.05185, -0.93743, -1.17395, -0.91775, -1.04130, -1.29148, -1.01450, -1.06319, -0.85628, -1.20810
+  mean paired delta = -1.00988  (sd of diffs = 0.18134)
+  95% CI (Student t, df=15) = [-1.10650, -0.91325]  halfwidth = 0.09663
+  paired t = -22.2763 (df=15), two-tailed p-value = 6.58281e-13
+  time change = -2.82% of baseline
+  statistically significant SAVING (optimized lower than baseline).
+
+Raw package energy (both packages, whole node) [J / 1000 hashes] (rapl):
+  n_pairs=16
+  baseline:  mean=6919.55527 median=6908.53214 sd=25.75376 spread=6886.28748..6972.34000
+  optimized: mean=6726.40427 median=6709.87124 sd=31.03380 spread=6700.26286..6783.29922
+  paired optimized-minus-baseline diffs = -195.51685, -179.94789, -241.32136, -127.95385, -112.90065, -221.63115, -198.50757, -186.81632, -221.11607, -176.62199, -198.35194, -243.09854, -189.84553, -203.95472, -168.90896, -223.92263
+  mean paired delta = -193.15100  (sd of diffs = 35.87971)
+  95% CI (Student t, df=15) = [-212.26995, -174.03205]  halfwidth = 19.11895
+  paired t = -21.5332 (df=15), two-tailed p-value = 1.07923e-12
+  whole-package / reserved-node RAPL; NOT causal energy attribution.
+  statistically significant SAVING (optimized lower than baseline).
+
+Idle-corrected package energy (pre-trial idle rate) [J / 1000 hashes] (rapl):
+  n_pairs=16
+  baseline:  mean=535.66006 median=533.40572 sd=5.00163 spread=529.72871..546.72497
+  optimized: mean=522.44487 median=521.74637 sd=5.21374 spread=515.94825..537.64490
+  paired optimized-minus-baseline diffs = -18.26245, -14.37531, -25.37360, -12.35644, +7.91619, -18.64631, -11.09187, -19.78862, -11.94532, -13.10159, -12.81686, -12.98802, -9.08522, -14.51965, -16.33984, -8.66817
+  mean paired delta = -13.21519  (sd of diffs = 7.07186)
+  95% CI (Student t, df=15) = [-16.98352, -9.44686]  halfwidth = 3.76833
+  paired t = -7.4748 (df=15), two-tailed p-value = 1.9668e-06
+  whole-package / reserved-node RAPL; NOT causal energy attribution.
+  statistically significant SAVING (optimized lower than baseline).
+
+Idle-corrected package energy (mean pre/post idle rate) [J / 1000 hashes] (rapl):
+  n_pairs=16
+  baseline:  mean=537.67026 median=535.41479 sd=5.00634 spread=531.73365..548.74814
+  optimized: mean=524.39847 median=523.70930 sd=5.21660 spread=517.90097..539.61181
+  paired optimized-minus-baseline diffs = -18.31849, -14.42708, -25.44154, -12.39307, +7.87816, -18.71001, -11.15101, -19.84116, -12.01105, -13.15268, -12.87500, -13.06040, -9.14221, -14.57917, -16.38781, -8.73614
+  mean paired delta = -13.27179  (sd of diffs = 7.07615)
+  95% CI (Student t, df=15) = [-17.04240, -9.50118]  halfwidth = 3.77061
+  paired t = -7.5023 (df=15), two-tailed p-value = 1.88199e-06
+  whole-package / reserved-node RAPL; NOT causal energy attribution.
+  statistically significant SAVING (optimized lower than baseline).
+
+Limitations:
+  - Exclusive-node two-package RAPL is NOT total facility energy and
+    does NOT eliminate RAPL model uncertainty (counter range, kernel
+    and I/O activity, idle leakage, frequency and temperature drift).
+  - An energy difference is credible only if reproducible across
+    independent jobs and attributable after the caveats above.
+  - The pairs come from ONE job; CPU frequency and idle-power drift
+    may violate the independent-pair assumption.

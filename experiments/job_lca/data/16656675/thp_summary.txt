@@ -1,0 +1,14 @@
+File: /mnt/aiongpfs/users/magakishiev/greenit-v2-run/experiments/thp_compare_results_16656675/thp_compare.csv  (12 timed runs)
+variant   n   mean ms  median ms    sd ms   min ms   max ms
+malloc    6   31.2246    31.2219   0.0240  31.1878  31.2525
+thp       6   30.4383    30.4394   0.0351  30.3996  30.4956
+
+paired per-trial deltas (thp - malloc): [-0.8108, -0.8154, -0.8493, -0.7357, -0.7851, -0.7212]
+mean paired delta = -0.7863 ms/hash (sd = 0.0494)
+95% CI (Student t, df=5) = [-0.8381, -0.7344]
+paired t = -38.9763 (df=5), two-tailed p-value = 2.09529e-07
+
+THP memory probe (AnonHugePages) is reported by thp_bench; consult
+the CSV probe_anon_hugepages_kb column for actual huge-page usage.
+THP allocation effects depend on the kernel's THP policy, which is
+recorded in metadata.txt (see thp_compare.slurm).
