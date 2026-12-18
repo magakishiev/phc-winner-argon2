@@ -1,0 +1,23 @@
+JobID                               JobName      State    Elapsed  AllocCPUS             NodeList ExitCode ConsumedEnergyRaw 
+------------ ------------------------------ ---------- ---------- ---------- -------------------- -------- ----------------- 
+16228187                   argon2-thp-bench  COMPLETED   00:10:09          4            aion-0202      0:0                   
+16228187.ba+                          batch  COMPLETED   00:10:09          4            aion-0202      0:0                   
+16228187.ex+                         extern  COMPLETED   00:10:09          4            aion-0202      0:0                   
+16228860                 argon2-simd-screen  COMPLETED   00:04:13          4            aion-0195      0:0                   
+16228860.ba+                          batch  COMPLETED   00:04:13          4            aion-0195      0:0                   
+16228860.ex+                         extern  COMPLETED   00:04:13          4            aion-0195      0:0                   
+16229084                      argon2-pw-exp  COMPLETED   00:02:47          4            aion-0199      0:0                   
+16229084.ba+                          batch  COMPLETED   00:02:47          4            aion-0199      0:0                   
+16229084.ex+                         extern  COMPLETED   00:02:47          4            aion-0199      0:0                   
+16229164                   argon2-pw-energy  COMPLETED   00:03:31          4            aion-0199      0:0                   
+16229164.ba+                          batch  COMPLETED   00:03:31          4            aion-0199      0:0                   
+16229164.ex+                         extern  COMPLETED   00:03:31          4            aion-0199      0:0                   
+16656472                argon2-pw-energy-v2  COMPLETED   00:01:11        128            aion-0165      0:0                   
+16656472.ba+                          batch  COMPLETED   00:01:11        128            aion-0165      0:0                   
+16656472.ex+                         extern  COMPLETED   00:01:11        128            aion-0165      0:0                   
+16656507                argon2-pw-energy-v2  COMPLETED   00:07:56        128            aion-0320      0:0                   
+16656507.ba+                          batch  COMPLETED   00:07:56        128            aion-0320      0:0                   
+16656507.ex+                         extern  COMPLETED   00:07:56        128            aion-0320      0:0                   
+16656675                      argon2-thp-v2  COMPLETED   00:02:38        128            aion-0165      0:0                   
+16656675.ba+                          batch  COMPLETED   00:02:38        128            aion-0165      0:0                   
+16656675.ex+                         extern  COMPLETED   00:02:38        128            aion-0165      0:0                   

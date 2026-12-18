@@ -1,0 +1,8 @@
+JobIDRaw,JobName,State,ElapsedRaw,AllocCPUS,AllocNodes,NodeList,Partition,ReqMem,MaxRSS,ConsumedEnergyRaw
+16228187,argon2-thp-bench,COMPLETED,609,4,1,aion-0202,batch,2G,,
+16228860,argon2-simd-screen,COMPLETED,253,4,1,aion-0195,batch,2G,,
+16229084,argon2-pw-exp,COMPLETED,167,4,1,aion-0199,batch,2G,,
+16229164,argon2-pw-energy,COMPLETED,211,4,1,aion-0199,batch,2G,,
+16656472,argon2-pw-energy-v2,COMPLETED,71,128,1,aion-0165,batch,4G,,
+16656507,argon2-pw-energy-v2,COMPLETED,476,128,1,aion-0320,batch,4G,,
+16656675,argon2-thp-v2,COMPLETED,158,128,1,aion-0165,batch,2G,,

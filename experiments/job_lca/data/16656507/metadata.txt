@@ -1,0 +1,35 @@
+
+## environment record (2026-12-09T22:36:11Z) ##
+base_commit=f105b4ddeb194fc9ad982e6643c3bc9558b37e34
+source_commit=fc05fae797587fad6b289c1e5a3463ae38af53f3
+source_tree=clean
+kernel=Linux 4.18.0-553.183.1.el8_10.x86_64 x86_64 GNU/Linux
+node=aion-0320
+job=16656507
+compiler=cc (GCC) 8.5.0 20210514 (Red Hat 8.5.0-30)
+cpu_model=model name	: AMD EPYC 7H12 64-Core Processor
+cpu_sockets=2
+cpu_cores=128
+allowed_cpus=Cpus_allowed_list:	0-127
+thp_enabled=[always] madvise never 
+see env_record/ for full details
+workload=Argon2id_v19_t3_m65536KiB_p4_out32;16_paired_rounds_400_hashes_each
+experiment_mode=final
+node_exclusive=yes
+pinned_cpus=0,1,2,3
+allowed_cpus=Cpus_allowed_list:	0-127
+pinned_cpu_topology:
+  cpu0 physical_package_id=0 core_id=0 numa_node=0
+  cpu1 physical_package_id=0 core_id=1 numa_node=0
+  cpu2 physical_package_id=0 core_id=2 numa_node=0
+  cpu3 physical_package_id=0 core_id=3 numa_node=0
+affinity_inside_process=pid 709576's current affinity list: 0-3
+Cpus_allowed_list:	0-3
+Cpus_allowed:	00000000,00000000,00000000,00000000,00000000,00000000,00000000,0000000f
+idle_before_rates=package-1=86849513,package-0=91326729
+idle_domains=package-1,package-0
+idle_after_rates=package-1=86880756,package-0=91183273
+idle_before=178176241 uJ/s
+idle_after=178064029 uJ/s
+job_start=freq_before.txt
+job_end=2026-12-09T22:44:05Z
